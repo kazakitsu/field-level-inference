@@ -6,14 +6,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from field_level.cosmo_util import Pk_Provider, growth_f_fitting
+from fli.cosmology import Pk_Provider, growth_f_fitting
 from fli_testing import PK_FILE, REDSHIFT, TRUTH, small_config
 
 from fli import cosmology
 from fli.config import Fixed, Uniform, UnsupportedError
 from fli.params import COSMO_DEFAULTS, build_param_set, constrain, unconstrain
 
-# Legacy sigma8 of the fiducial cosmology (notes; field_level/cosmo_util.Pk_Provider.sigmaR).
+# Legacy sigma8 of the fiducial cosmology (notes; fli.cosmology.Pk_Provider.sigmaR).
 SIGMA8_FIDUCIAL = 0.8350
 K_PROBE = 0.1  # h/Mpc, where d P / d theta is checked
 

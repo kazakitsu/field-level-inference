@@ -495,7 +495,7 @@ def test_fixed_and_sampled_parameters_give_the_same_likelihood(rsd_case, name, v
 
 @pytest.fixture(scope="module")
 def cosmo_case() -> Case:
-    from field_level.cosmo_util import Pk_Provider
+    from fli.cosmology import Pk_Provider
 
     provider = Pk_Provider()
     cfg = small_config(pk="cosmo", params={k: Fixed(v) for k, v in COSMO_FIXED.items()})

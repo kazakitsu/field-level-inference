@@ -20,8 +20,7 @@ from pathlib import Path
 import numpy as np
 
 import fli
-from fli.config import ConfigError, RunConfig
-from fli.config_hash import file_sha256
+from fli.config import ConfigError, RunConfig, file_sha256
 from fli.config_toml import to_toml
 from fli.ic import legacy_ic_to_w
 from fli.io import array_checksum

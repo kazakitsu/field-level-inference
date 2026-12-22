@@ -17,8 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from fli.config import GridConfig, RunConfig
-from fli.config_hash import model_hash, run_hash
+from fli.config import GridConfig, RunConfig, model_hash, run_hash
 from fli.posterior import build_posterior
 from fli.runner.context import RunContext, build_context
 from fli_testing import TRUTH, make_mock, small_config

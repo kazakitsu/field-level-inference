@@ -46,7 +46,7 @@ DAMPING_NAMES = ("Sigma2", "Sigma2_mu2", "Sigma2_mu4")
 # Line of sight of every model (fli.ic convention 4).
 LOS = "z"
 # Value of an absent damping parameter: exp(0) = 1, no damping (legacy: the factor is applied
-# only for the names given in the params file).
+# only for the names given in the configuration).
 _NO_DAMPING = 0.0
 # The only precision policy implemented so far (design 4.5; "f32mixed" comes later).
 _SUPPORTED_DTYPE = "f64"

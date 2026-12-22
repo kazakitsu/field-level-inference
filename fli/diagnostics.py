@@ -1,4 +1,8 @@
-"""Effective sample size, Monte Carlo standard errors and efficiencies of scalar MCMC output.
+"""MCMC diagnostics on host arrays (design 5.4): ESS estimators, R-hat, energy and PCA mixing.
+
+Plain numpy / scipy; inputs are (chains, draws) arrays of one scalar quantity unless stated.
+
+Effective sample size, Monte Carlo standard errors and efficiencies of scalar MCMC output.
 
 Every function takes `x: (chains, draws)` real (one scalar quantity; a single chain is `(1, draws)`)
 as a host numpy array and returns plain floats, nan when the quantity is undefined (fewer than
@@ -9,16 +13,54 @@ decisions use the smallest of the four (`ess_min`).  The Stan estimators (`ess_m
 `ess_bulk`, `ess_tail`) follow Vehtari et al. 2021 (arXiv:1903.08008) and the truncation rules
 of the R package `posterior` as stated in their docstrings (biased lagged autocovariances, not
 rescaled by n / (n - 1); differences from `posterior` are O(1/n)).
+
+Split R-hat: classical (BDA3) and rank-normalized (Vehtari et al. 2021, arXiv:1903.08008).
+
+Inputs are `x: (chains, draws)` real host arrays (a single chain is `(1, draws)`; splitting gives
+two half-chains, so R-hat is defined for it).  Results are floats, nan when undefined (fewer than
+4 draws, non-finite draws, zero within-chain variance).
+
+Energy diagnostics and principal-component ESS (design 2.3, 5.4, 8.1).
+
+These are the diagnostics that identified the slowness of the legacy code: when the potential
+energy U is driven by a few global parameters, the HMC energy level moves by about one unit of
+n_band per draw and its autocorrelation time follows from the explained variance.  Plain numpy on
+host arrays.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 from scipy import special, stats
 
 from fli.errors import ConfigError
+
+__all__ = [
+    "autocovariance",
+    "efficiency",
+    "energy_diagnostics",
+    "ess_batch_means",
+    "ess_bulk",
+    "ess_equal_weight_mean",
+    "ess_min",
+    "ess_multichain",
+    "ess_per_chain",
+    "ess_pooled_mean",
+    "ess_sum",
+    "ess_tail",
+    "geyer_tau",
+    "mcse_mean",
+    "pca_ess",
+    "rank_normalized_rhat_bulk",
+    "rank_normalized_rhat_tail",
+    "rank_normalized_split_rhat",
+    "split_rhat",
+    "tail_probability",
+]
+
 
 # Brief (fli stage 2 DIAGNOSTICS): every estimator is undefined below 4 draws per chain.
 MIN_DRAWS = 4
@@ -34,6 +76,9 @@ STAN_LAG_MARGIN = 5
 # Efficiency units (design 5.4): ESS per 1000 gradient evaluations and per GPU hour.
 GRADS_PER_UNIT = 1000.0
 SECONDS_PER_HOUR = 3600.0
+
+
+# --- Effective sample size ---
 
 
 def _as_chains(x: np.ndarray) -> np.ndarray:
@@ -330,3 +375,205 @@ def efficiency(
     ok = gpu_seconds is not None and gpu_seconds > 0
     per_hour = SECONDS_PER_HOUR * ess / gpu_seconds if ok else float("nan")
     return {"ess_per_1000_grad": float(per_grad), "ess_per_gpu_hour": float(per_hour)}
+
+
+# --- R-hat ---
+
+
+def _rhat_of_split(s: np.ndarray) -> float:
+    """sqrt(var_plus / W) of already split chains s: (M, N), var_plus = (N-1)/N W + B/N."""
+    n = s.shape[1]
+    w = float(np.mean(np.var(s, axis=1, ddof=1)))
+    if not w > 0.0:
+        return float("nan")
+    b = n * float(np.var(s.mean(axis=1), ddof=1))
+    return math.sqrt(((n - 1) / n * w + b / n) / w)
+
+
+def split_rhat(x: np.ndarray) -> float:
+    """Classical split R-hat (Gelman et al. BDA3) of x: (chains, draws) real.
+
+    Each chain is cut into its first and last n // 2 draws (middle draw dropped if n is odd);
+    W = mean within-half variance (ddof 1), B = N var(half means, ddof 1),
+    R = sqrt(((N-1)/N W + B/N) / W).
+    """
+    x = _as_chains(x)
+    if _is_degenerate(x):
+        return float("nan")
+    return _rhat_of_split(_split_chains(x))
+
+
+def rank_normalized_rhat_bulk(x: np.ndarray) -> float:
+    """Bulk part of the rank-normalized split R-hat: split R-hat of z = Phi^-1((r - 3/8)/(S+1/4))
+    of the split chains, ranks over all draws pooled.  Invariant under any strictly increasing
+    transform of x."""
+    x = _as_chains(x)
+    if _is_degenerate(x):
+        return float("nan")
+    return _rhat_of_split(_z_scale(_split_chains(x)))
+
+
+def rank_normalized_rhat_tail(x: np.ndarray) -> float:
+    """Tail part (Vehtari et al. 2021 sec. 4.2): the bulk statistic of the folded draws
+    |x - median(x)| (median of all draws pooled).  Folding happens on the original scale, so it is
+    invariant under increasing affine maps of x but not under nonlinear monotone ones."""
+    x = _as_chains(x)
+    if _is_degenerate(x):
+        return float("nan")
+    return rank_normalized_rhat_bulk(np.abs(x - np.median(x)))
+
+
+def rank_normalized_split_rhat(x: np.ndarray) -> float:
+    """Rank-normalized split R-hat (Vehtari et al. 2021): max of rank_normalized_rhat_bulk and
+    rank_normalized_rhat_tail.  x: (chains, draws) real.  nan if either part is undefined."""
+    parts = (rank_normalized_rhat_bulk(x), rank_normalized_rhat_tail(x))
+    return float(max(parts)) if np.all(np.isfinite(parts)) else float("nan")
+
+
+# --- Energy diagnostics and principal-component ESS ---
+
+
+def _check_energy_inputs(
+    theta: np.ndarray,
+    u: np.ndarray,
+    dim: int,
+    n_band: float,
+    names: Sequence[str],
+    energy: np.ndarray | None,
+) -> None:
+    """Raise ConfigError on inconsistent shapes or non-positive dim / n_band."""
+    if theta.ndim != 3:
+        raise ConfigError(f"theta: expected shape (chains, draws, n_theta), got {theta.shape}")
+    if u.shape != theta.shape[:2]:
+        raise ConfigError(f"U: expected shape {theta.shape[:2]} (chains, draws), got {u.shape}")
+    if energy is not None and np.shape(energy) != theta.shape[:2]:
+        raise ConfigError(
+            f"energy: expected shape {theta.shape[:2]} (chains, draws) or None, "
+            f"got {np.shape(energy)}"
+        )
+    if len(names) != theta.shape[2]:
+        raise ConfigError(
+            f"names: expected {theta.shape[2]} names (one per theta column), got {len(names)}"
+        )
+    if not dim > 0:
+        raise ConfigError(f"dim: number of degrees of freedom must be > 0, got {dim!r}")
+    if not n_band > 0:
+        raise ConfigError(f"n_band: must be > 0, got {n_band!r}")
+
+
+def _regression(tc: np.ndarray, uc: np.ndarray) -> tuple[float, float]:
+    """Explained and residual variance (ddof 1) of the least-squares fit of uc on tc.
+
+    tc: (N, n_theta), uc: (N,), both with chain means removed (hence no intercept); constant
+    columns are dropped.
+    """
+    keep = tc.std(axis=0) > 0
+    if not np.any(keep):
+        return 0.0, float(np.var(uc, ddof=1))
+    coef, *_ = np.linalg.lstsq(tc[:, keep], uc, rcond=None)
+    yhat = tc[:, keep] @ coef
+    return float(np.var(yhat, ddof=1)), float(np.var(uc - yhat, ddof=1))
+
+
+def _correlations(tc: np.ndarray, uc: np.ndarray, names: Sequence[str]) -> dict[str, float]:
+    """{name: pooled correlation of uc (C, n) and tc[:, :, a] (C, n)}, chain means removed."""
+    corr = {}
+    for a, name in enumerate(names):
+        den = math.sqrt(float(np.sum(uc**2) * np.sum(tc[:, :, a] ** 2)))
+        corr[name] = float(np.sum(uc * tc[:, :, a]) / den) if den > 0 else float("nan")
+    return corr
+
+
+def _ebfmi(energy: np.ndarray) -> np.ndarray:
+    """Per-chain E-BFMI mean(diff(E)^2) / var(E) (ddof 0) of energy: (C, n); returns (C,)."""
+    e = np.asarray(energy, dtype=float)
+    return np.mean(np.diff(e, axis=1) ** 2, axis=1) / np.var(e, axis=1)
+
+
+def energy_diagnostics(
+    theta: np.ndarray,
+    U: np.ndarray,  # noqa: N803  (name of the design)
+    dim: int,
+    n_band: float,
+    names: Sequence[str],
+    energy: np.ndarray | None = None,
+) -> dict:
+    """Energy diagnostics of a run.
+
+    theta: (chains, draws, n_theta) real global parameters; U: (chains, draws) real potential
+    energy in sampler coordinates; dim: number of degrees of freedom d; n_band: the per-draw
+    energy band N_band; names: n_theta names; energy: (chains, draws) Hamiltonian energy or None.
+    Returns
+      "var_U": mean over chains of the within-chain variance of U (ddof 1);
+      "var_U_pooled": variance of all U (ddof 1); "dim", "n_band": the inputs;
+      "var_U_over_half_dim": var_U / (d / 2) (1 for a Gaussian target);
+      "corr_U_theta": {name: correlation of U and theta_name, chain means removed, pooled};
+      "ess_U", "iat_U": ess_sum of U and C n / ess_U;
+      "regression_explained_var", "regression_residual_var", "regression_R2": least squares of
+        U on theta (chain means removed, pooled; variances ddof 1; R2 = expl / (expl + resid));
+      "tau_energy_pred": 4 explained / n_band - 1, the autocorrelation time of an AR(1) level
+        with stationary variance `explained` and per-draw innovation variance n_band;
+      "ebfmi_chains": per chain mean(diff(E)^2) / var(E) (ddof 0), "ebfmi": their mean (both
+        absent if energy is None; Betancourt arXiv:1604.00695).
+    """
+    theta = np.asarray(theta, dtype=float)
+    u = np.asarray(U, dtype=float)
+    _check_energy_inputs(theta, u, dim, n_band, names, energy)
+    nch, nd, nth = theta.shape
+    var_u = float(np.mean(np.var(u, axis=1, ddof=1)))
+    out: dict = {
+        "var_U": var_u,
+        "var_U_pooled": float(np.var(u, ddof=1)),
+        "dim": int(dim),
+        "n_band": float(n_band),
+        "var_U_over_half_dim": var_u / (dim / 2.0),
+    }
+    uc = u - u.mean(axis=1, keepdims=True)
+    tc = theta - theta.mean(axis=1, keepdims=True)
+    out["corr_U_theta"] = _correlations(tc, uc, names)
+    ess_u = ess_sum(u)
+    out["ess_U"] = ess_u
+    out["iat_U"] = nch * nd / ess_u if ess_u > 0 else float("nan")
+    explained, resid = _regression(tc.reshape(-1, nth), uc.reshape(-1))
+    out["regression_explained_var"] = explained
+    out["regression_residual_var"] = resid
+    tot = explained + resid
+    out["regression_R2"] = explained / tot if tot > 0 else float("nan")
+    out["tau_energy_pred"] = 4.0 * explained / n_band - 1.0
+    if energy is not None:
+        ratio = _ebfmi(energy)
+        out["ebfmi_chains"] = [float(r) for r in ratio]
+        out["ebfmi"] = float(np.mean(ratio))
+    return out
+
+
+def pca_ess(theta: np.ndarray, standardize: bool = False) -> list[dict]:
+    """ESS per draw along the principal directions of the pooled posterior covariance.
+
+    theta: (chains, draws, n_theta) real.  The pooled covariance (or, with `standardize`, the
+    correlation matrix) of all draws is diagonalized; for each eigenvector v, largest eigenvalue
+    first, the projection (theta - pooled mean) @ v (theta divided by its pooled sd first if
+    `standardize`) is passed to ess_sum.  Returns [{"eigval": float, "vector": list (n_theta,),
+    "ess_per_draw": ess_sum / (chains draws)}]; the sign of each vector is arbitrary.
+    """
+    theta = np.asarray(theta, dtype=float)
+    if theta.ndim != 3:
+        raise ConfigError(f"theta: expected shape (chains, draws, n_theta), got {theta.shape}")
+    nch, nd, nth = theta.shape
+    tc = theta - theta.mean(axis=(0, 1), keepdims=True)
+    if standardize:
+        sd = tc.reshape(-1, nth).std(axis=0, ddof=1)
+        tc = tc / np.where(sd > 0, sd, 1.0)
+    cov = np.atleast_2d(np.cov(tc.reshape(-1, nth), rowvar=False))
+    lam, vec = np.linalg.eigh(cov)
+    out = []
+    for i in np.argsort(lam)[::-1]:
+        ess = ess_sum(tc @ vec[:, i])
+        out.append(
+            {
+                "eigval": float(lam[i]),
+                "vector": vec[:, i].tolist(),
+                "ess_per_draw": ess / (nch * nd),
+            }
+        )
+    return out

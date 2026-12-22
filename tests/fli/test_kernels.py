@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from blackjax.mcmc import nuts as bj_nuts
 
+from fli import kernels
 from fli.errors import ConfigError
 from fli.kernels import (
     NUTS,
@@ -19,7 +20,6 @@ from fli.kernels import (
     PURPOSE_TRAJECTORY,
     Kernel,
     StepInfo,
-    base,
     make_kernel,
     register,
     transition_key,
@@ -252,7 +252,7 @@ def test_registry_lookup_duplicate_and_bad_settings(monkeypatch):
     with pytest.raises(ConfigError, match="nuts"):
         make_kernel("no_such_kernel")
     # Work on a copy of the registry so that this test leaves the module state unchanged.
-    monkeypatch.setattr(base, "_REGISTRY", dict(base._REGISTRY))
+    monkeypatch.setattr(kernels, "_REGISTRY", dict(kernels._REGISTRY))
     with pytest.raises(ConfigError, match="already registered"):
         register("nuts", NUTS)
     register("nuts_copy", NUTS)

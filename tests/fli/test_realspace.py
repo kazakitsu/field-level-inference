@@ -7,9 +7,6 @@ import fli  # noqa: F401, I001  (first: enables x64 before anything else)
 import dataclasses
 import functools
 import math
-import re
-import warnings
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -27,7 +24,6 @@ from scipy import special, stats
 
 from fli import forward, likelihoods, posterior
 from fli.config import ConfigError, LikelihoodConfig, Normal, UnsupportedError
-from fli.config_legacy import load_legacy
 from fli.ic import mode_table
 from fli.likelihoods import (
     count_rate,
@@ -372,35 +368,11 @@ def test_unsupported_and_invalid_real_space_configurations():
 
 
 # ---------------------------------------------------------------------------------------------
-# Corpus: every distinct configuration builds or is refused for a documented reason
+# Reduced grids
 # ---------------------------------------------------------------------------------------------
 
-CORPUS_DIR = Path(__file__).resolve().parents[2] / "scripts" / "slurm"
-# Largest linear grid of the reduced corpus configurations.
+# Largest linear grid of the reduced configurations.
 CORPUS_MAX_NG = 16
-# Documented refusals (UnsupportedError / ConfigError messages of fli.forward, fli.posterior,
-# fli.params and fli.config).
-DOCUMENTED_REASONS = (
-    r"model\.forward = ",
-    r"model\.lpt_order = ",
-    r"model\.matter = ",
-    r"model\.include_G2_zz = ",
-    r"model\.bias_order = ",
-    r"numerics\.dtype = ",
-    r"ic\.mode = ",
-    r"likelihood\.assigned_field = ",
-    r"likelihood\.ng_max = ",
-    r"params \[.*Sigma2",
-    r"params\.log_Peded = ",
-    r"grid\.ng_L = ",
-    r"params\.\w+ = .*has no effect",
-)
-
-
-def corpus_key(cfg):
-    lik, grid = cfg.likelihood, cfg.grid
-    return (cfg.model.name, lik.kind, lik.kmax, lik.ng_max, lik.assigned_field,
-            grid.ng, grid.ng_L, grid.ng_E, cfg.model.include_G2_zz)  # fmt: skip
 
 
 def reduced(cfg):
@@ -423,42 +395,6 @@ def reduced(cfg):
     else:
         lik = dataclasses.replace(lik, ng_max=div(lik.ng_max, 2))
     return dataclasses.replace(cfg, grid=grid, likelihood=lik), s
-
-
-@functools.cache
-def corpus_outcomes():
-    """{key: (file name, outcome)}; outcome "builds" or "<ErrorClass>: <message>"."""
-    out = {}
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for path in sorted(CORPUS_DIR.glob("**/params_*.dat")):
-            try:
-                cfg = load_legacy(str(path))
-            except ConfigError:
-                continue  # load failures: tests/fli/test_config.py
-            key = corpus_key(cfg)
-            if key in out:
-                continue
-            small, _ = reduced(cfg)
-            try:
-                posterior.build_posterior(small)
-                outcome = "builds"
-            except ConfigError as err:  # UnsupportedError is a ConfigError
-                outcome = f"{type(err).__name__}: {err}"
-            out[key] = (path.name, outcome)
-    return out
-
-
-def test_distinct_corpus_configurations_build_or_are_refused_for_a_stated_reason():
-    if not CORPUS_DIR.is_dir():
-        pytest.skip("scripts/slurm is absent")
-    outcomes = corpus_outcomes()
-    assert outcomes
-    for key, (name, outcome) in outcomes.items():
-        if outcome == "builds":
-            continue
-        assert any(re.search(p, outcome) for p in DOCUMENTED_REASONS), (key, name, outcome)
-    assert any(o == "builds" for _, o in outcomes.values())
 
 
 def test_reduced_grid_rule():

@@ -21,20 +21,30 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import jax.scipy as jsp
 import numpy as np
+from jax import jit
 
-from field_level.cosmo_util import Pk_Provider, growth_f_fitting
 from fli.config import ConfigError, RunConfig, UnsupportedError
 from fli.params import ParamSet
 
-__all__ = ["CosmologySetup", "CosmoArrays", "build_cosmology", "evaluate", "sigma8"]
+__all__ = [
+    "CosmologySetup",
+    "CosmoArrays",
+    "Pk_Provider",
+    "build_cosmology",
+    "evaluate",
+    "growth_f_fitting",
+    "sigma8",
+]
 
-# Parameters the emulator reads, in the order of Pk_Provider.pk_lin_table (field_level/
-# cosmo_util.py: omega_b, omega_c, hubble, ns, ln1010As, z).
+# Parameters the emulator reads, in the order of Pk_Provider.pk_lin_table (omega_b, omega_c,
+# hubble, ns, ln1010As, z).
 EMULATOR_PARAMS = ("ob", "oc", "hubble", "ns", "ln1010As")
 # Emulator inputs that may be sampled; ln1010As is always fixed (fli.config.FIXED_ONLY).
 SAMPLEABLE_COSMO = ("ob", "oc", "hubble", "ns")
@@ -44,13 +54,61 @@ SIGMA8_REDSHIFT = 0.0
 NO_RSD_GROWTH_F = 0.0
 
 
+# --- Emulator and growth rate ---
+@jit
+def growth_f_fitting(z, OM0):
+    a = 1.0 / (1 + z)
+    a3 = a * a * a
+    Ea = OM0 / a3 + (1.0 - OM0)
+    OM_a = OM0 / a3 / Ea
+    return OM_a ** (5.0 / 9.0)
+
+
+class Pk_Provider:
+    """Small helper to supply [k, P(k)] in physical h/Mpc units for Base_Forward.linear_modes."""
+
+    def __init__(self):
+        from cosmopower_jax.cosmopower_jax import CosmoPowerJAX as CPJ
+
+        self.cp = CPJ(probe="mpk_lin")
+
+    @partial(jit, static_argnames=("self",))
+    def pk_lin_table(self, cosmo_params):
+        ### cosmo_params = omega_b, omega_c, hubble, ns, ln1010As, z
+        x = jnp.asarray(cosmo_params)
+        hubble = x[2]
+        # Emulated modes are in 1/Mpc. Convert to h/Mpc.
+        k_emu = self.cp.modes
+        P_emu = self.cp.predict(x)
+        k = k_emu / hubble
+        P = P_emu * hubble**3
+        return jnp.stack([k, P], axis=0).T  # shape (N, 2)
+
+    @partial(jit, static_argnames=("self",))
+    def pow_Pk(self, k, norm=2e4, n_pow=-2.5):
+        return norm * (k / 0.1) ** n_pow
+
+    @partial(jit, static_argnames=("self", "R", "integral_type"))
+    def sigmaR(self, pk_lin, R=8.0, integral_type="trap"):
+        if integral_type == "trap":
+            x = pk_lin[:, 0] * R
+            wk = 3.0 * (jnp.sin(x) / x / x - jnp.cos(x) / x) / x
+            sigma8 = jnp.sqrt(
+                jsp.integrate.trapezoid(
+                    pk_lin[:, 0] ** 3 * pk_lin[:, 1] * wk**2 / (2.0 * jnp.pi**2),
+                    jnp.log(pk_lin[:, 0]),
+                )
+            )
+        return sigma8
+
+
 @dataclass(frozen=True)
 class CosmologySetup:
     """Static, host-side description of the cosmology of a posterior.
 
     pk        "cosmo" | "file"
     redshift  redshift of the linear power table
-    provider  `field_level.cosmo_util.Pk_Provider` for pk == "cosmo", else None
+    provider  `Pk_Provider` (this module) for pk == "cosmo", else None
     static    True when the linear power does not depend on a sampled variable
     """
 

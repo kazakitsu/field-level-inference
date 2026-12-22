@@ -156,10 +156,9 @@ def kquad_config(*, sampled: tuple[str, ...] | None = None, **overrides) -> RunC
     return small_config(sampled=lin_sampled, model=model, params=params_q, **overrides)
 
 
-# Count configuration (count_config): the legacy Poisson file of mean count 1000,
-# scripts/slurm/poisson_mocks/params_1lpt_matter_lin_poisson_mean1000_s1995_ng128_k64_r_space_
-# b0.5_0_0_logPerr_free_chain0_restart0.dat (model 1lpt_matter_lin_c0, poisson_rate_floor 1e-8,
-# lpt_assigned_field 1): A U(0.5, 1.5), Ab1 U(0, 4) (truth 0.5), c0 N(0, 20),
+# Count configuration (count_config): the legacy Poisson production run of mean count 1000,
+# ng 128, r space (model 1lpt_matter_lin_c0, rate floor 1e-8, assigned field):
+# A U(0.5, 1.5), Ab1 U(0, 4) (truth 0.5), c0 N(0, 20),
 # log_Perr N(3.4183028495650944, 1) with N = cell_volume exp(-log_Perr) = 1000 at its cell of
 # (2000 / 64)^3 (Mpc/h)^3.  COUNT_BOX keeps that cell at ng_E = 8.
 COUNT_LOG_PERR = 3.4183028495650944

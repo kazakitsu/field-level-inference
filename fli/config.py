@@ -1,17 +1,25 @@
 """Run configuration of fli: typed, frozen settings of a run.
 
-Design: notes/refactor_design_ja.md 4.1 (blocks), 6.2 (model_hash / run_hash), Appendix A
-(mapping from the legacy params file).  Every dataclass validates itself at construction and
-raises `ConfigError` naming the key, the value and the fix.  Which parameters a model actually
-uses is decided by `fli.params`, not here.
+Design: notes/refactor_design_ja.md 4.1 (blocks), 6.2 (model_hash / run_hash).  Every dataclass
+validates itself at construction and raises `ConfigError` naming the key, the value and the fix.
+Which parameters a model actually uses is decided by `fli.params`, not here.
 
-Readers: `fli.config_legacy.load_legacy` (legacy params files), `fli.config_toml.from_toml` and
-`to_toml` (TOML); hashes: `fli.config_hash`.  This module offers only `load(path)` on top.
+The configuration file is TOML: `fli.config_toml.from_toml` and `to_toml`.  This module offers
+`load(path)` on top, and the hashes.
+
+Hashes of a RunConfig (design 6.2): model_hash and run_hash.
+
+model_hash covers what defines the posterior (no file paths, init, sampler, output or numerics);
+run_hash adds what defines the sampler coordinates, the numerics and the thinning.  File contents
+and library versions enter through the caller's `fingerprints`.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,12 +29,14 @@ from fli.errors import ConfigError, UnsupportedError
 __all__ = ["ConfigError", "UnsupportedError", "Uniform", "Normal", "Fixed", "Prior", "ParamConfig",
     "DataConfig", "GridConfig", "ModelConfig", "LikelihoodConfig", "ICConfig", "InitConfig",
     "SamplerConfig", "OutputConfig", "NumericsConfig", "RunConfig", "UNIFORM_FAMILY",
-    "NORMAL_FAMILY", "FIXED_ONLY", "KNOWN_PARAMS", "PLAIN_BIAS_NAMES", "load"]
+    "NORMAL_FAMILY", "FIXED_ONLY", "KNOWN_PARAMS", "PLAIN_BIAS_NAMES", "load",
+    "RUN_HASH_SAMPLER_FIELDS", "model_payload", "run_payload", "model_hash", "run_hash",
+    "file_sha256"]
 # fmt: on
 
-# Prior families of the legacy params format (field_level/inference.py: draw_uniform_or_fix,
-# sample_uniform_deterministic_or_fix, draw_positive_or_fix -> uniform; draw_normal_or_fix and
-# the noise sites -> normal).  Used only by the legacy reader to read "NAME a b".
+# Parameter names grouped by the prior family of the legacy model (field_level/inference.py:
+# draw_uniform_or_fix, sample_uniform_deterministic_or_fix, draw_positive_or_fix -> uniform;
+# draw_normal_or_fix and the noise sites -> normal); together they make KNOWN_PARAMS.
 UNIFORM_FAMILY = ("A", "sigma8", "oc", "hubble", "ob", "ns", "growth_f", "Ab1", "b1", "mean_count")
 # fmt: off
 NORMAL_FAMILY = ("A2b2", "b2", "A2bG2", "bG2", "A3b3", "b3", "A3bdG2", "bdG2", "A3bG3", "bG3",
@@ -47,9 +57,21 @@ MIN_GRID_SIZE = 4
 MIN_NG_MAX = 2
 # Legacy poisson_rate_floor default (field_level/inference.py, err_params.get(..., 1.0e-12)).
 DEFAULT_RATE_FLOOR = 1.0e-12
-# Allowed NUTS doublings; must equal fli.kernels.nuts.MIN_DOUBLINGS / MAX_DOUBLINGS (config may
+# Allowed NUTS doublings; must equal fli.kernels.MIN_DOUBLINGS / MAX_DOUBLINGS (config may
 # not import kernels; the stage-2 runner brief fixes the range 1..12).
 MIN_DOUBLINGS, MAX_DOUBLINGS = 1, 12
+
+# Sampler fields that change the sampler coordinates and therefore enter run_hash (design 6.2).
+RUN_HASH_SAMPLER_FIELDS = (
+    "bias_coords",
+    "dense_block",
+    "target_accept",
+    "kernel",
+    "max_doublings",
+)
+
+# Read size of file_sha256: 1 MiB keeps memory flat for multi-GB mock files.
+_HASH_CHUNK_BYTES = 1 << 20
 
 
 # ---------------------------------------------------------------------------------------------
@@ -183,13 +205,12 @@ class ParamConfig:
 
 @dataclass(frozen=True)
 class DataConfig:
-    """Data block.  box in Mpc/h; data = file (+ noise_file, legacy noise_path)."""
+    """Data block.  box in Mpc/h; data = file (+ noise_file)."""
 
     file: str
     box: float
     redshift: float
     noise_file: str | None = None
-    true_ic: str | None = None
 
     def __post_init__(self) -> None:
         _check_str(self, "file", "data.file")
@@ -198,7 +219,6 @@ class DataConfig:
             _fail("data.box", self.box, "the box size (Mpc/h) must be positive")
         _check_float(self, "redshift", "data.redshift")
         _check_str(self, "noise_file", "data.noise_file", optional=True)
-        _check_str(self, "true_ic", "data.true_ic", optional=True)
 
 
 @dataclass(frozen=True)
@@ -219,7 +239,7 @@ class GridConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """Forward model.  `name` is the legacy model_name, a label only (never interpreted)."""
+    """Forward model.  `name` is a free label (never interpreted)."""
 
     pk: str = "cosmo"
     pk_file: str | None = None
@@ -264,8 +284,8 @@ class ModelConfig:
 class LikelihoodConfig:
     """Likelihood.  Exactly one of kmax (h/Mpc, gaussian_k only) and ng_max (even, >= 2).
 
-    assigned_field (legacy lpt_assigned_field) compares the real-space assigned field; its
-    combination with gaussian_k is rejected when the posterior is built, as in the legacy model.
+    assigned_field compares the real-space assigned field; its combination with gaussian_k is
+    rejected when the posterior is built, as in the legacy model.
     """
 
     kind: str
@@ -350,7 +370,7 @@ class InitConfig:
 
 @dataclass(frozen=True)
 class SamplerConfig:
-    """Sampler settings.  draws: target number of saved draws in total (legacy n_samples).
+    """Sampler settings.  draws: target number of saved draws in total.
 
     kernel: registered kernel name (fli.kernels); max_doublings: NUTS tree doublings (1..12);
     initial_step_size: start of the dual averaging of a fresh warmup (> 0); follower_warmup:
@@ -367,9 +387,6 @@ class SamplerConfig:
     bias_coords: str = "as_prior"
     tuning_from: str | None = None
     tuning_chain: int | None = None
-    tuning_iter: int | None = None
-    tuning_mode: str | None = None
-    save_tuning: bool | None = None
     kernel: str = "nuts"
     max_doublings: int = 10
     initial_step_size: float = 0.05
@@ -409,15 +426,6 @@ class SamplerConfig:
         )
         _check_str(self, "tuning_from", "sampler.tuning_from", optional=True)
         _check_int(self, "tuning_chain", "sampler.tuning_chain", lo=0, optional=True)
-        _check_int(self, "tuning_iter", "sampler.tuning_iter", lo=0, optional=True)
-        _check_str(
-            self,
-            "tuning_mode",
-            "sampler.tuning_mode",
-            optional=True,
-            choices=("tuning_only", "broadcast"),
-        )
-        _check_bool(self, "save_tuning", "sampler.save_tuning", optional=True)
 
 
 @dataclass(frozen=True)
@@ -426,7 +434,6 @@ class OutputConfig:
     batch_seconds: target wall time of one sampling batch (design 6.6, > 0)."""
 
     run_dir: str
-    legacy_save_path: str | None = None
     thin: int = 1
     ic_snapshots: bool = False
     ic_pk: tuple[int, float, float] | None = None
@@ -434,7 +441,6 @@ class OutputConfig:
 
     def __post_init__(self) -> None:
         _check_str(self, "run_dir", "output.run_dir")
-        _check_str(self, "legacy_save_path", "output.legacy_save_path", optional=True)
         _check_int(self, "thin", "output.thin", lo=1)
         _check_float(self, "batch_seconds", "output.batch_seconds")
         if not self.batch_seconds > 0.0:
@@ -533,13 +539,107 @@ class RunConfig:
 
 
 def load(path: str) -> RunConfig:
-    """`.toml` -> fli.config_toml.from_toml, anything else -> fli.config_legacy.load_legacy."""
-    # Imported here: both reader modules import this one.
-    if str(path).endswith(".toml"):
-        from fli.config_toml import from_toml
+    """Read the configuration file at `path` (whatever its name) as TOML with
+    fli.config_toml.from_toml.  Text that is not valid TOML is a ConfigError that names the path
+    and keeps the message of the TOML parser."""
+    # Imported here: fli.config_toml imports this module.
+    import tomllib
 
-        with open(path, encoding="utf-8") as f:
-            return from_toml(f.read())
-    from fli.config_legacy import load_legacy
+    from fli.config_toml import from_toml
 
-    return load_legacy(path)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    try:
+        return from_toml(text)
+    except ConfigError as exc:
+        if not isinstance(exc.__cause__, tomllib.TOMLDecodeError):
+            raise
+        raise ConfigError(
+            f"{path}: {exc}; fli reads TOML configuration files only, legacy `key value` "
+            "params files are not supported"
+        ) from exc
+
+
+# ---------------------------------------------------------------------------------------------
+# Hashes (design 6.2)
+# ---------------------------------------------------------------------------------------------
+
+
+def _prior_payload(p: ParamConfig) -> dict[str, Any]:
+    if p.tied_to is not None:
+        return {"tied_to": p.tied_to}
+    prior = p.prior
+    if isinstance(prior, Uniform):
+        return {"prior": "uniform", "lo": prior.lo, "hi": prior.hi}
+    if isinstance(prior, Normal):
+        return {"prior": "normal", "mean": prior.mean, "sd": prior.sd}
+    return {"prior": "fixed", "value": prior.value}
+
+
+def model_payload(cfg: RunConfig) -> dict[str, Any]:
+    """The part of `cfg` that defines the posterior (JSON-serializable, no file paths)."""
+    grid = cfg.grid
+    model = {
+        name: getattr(cfg.model, name)
+        for name in cfg.model.__dataclass_fields__
+        if name not in ("name", "pk_file")
+    }
+    lik = cfg.likelihood
+    return {
+        "data": {"box": cfg.data.box, "redshift": cfg.data.redshift},
+        "grid": {"ng": grid.ng, "ng_L": grid.ng_L, "ng_E": grid.ng_E},
+        "model": model,
+        "likelihood": {
+            "kind": lik.kind,
+            "kmax": lik.kmax,
+            "ng_max": lik.ng_max,
+            "rate_floor": lik.rate_floor,
+            "assigned_field": lik.assigned_field,
+        },
+        "params": {p.name: _prior_payload(p) for p in sorted(cfg.params, key=lambda p: p.name)},
+        "ic": {"mode": cfg.ic.mode},
+    }
+
+
+def run_payload(cfg: RunConfig) -> dict[str, Any]:
+    """model_payload plus what defines the sampler coordinates, the numerics and the thinning
+    (output.thin, key "thin")."""
+    sampler = {}
+    for name in RUN_HASH_SAMPLER_FIELDS:
+        value = getattr(cfg.sampler, name)
+        sampler[name] = list(value) if isinstance(value, tuple) else value
+    return {
+        **model_payload(cfg),
+        "numerics": {"dtype": cfg.numerics.dtype},
+        "sampler": sampler,
+        # Thinning fixes which transitions are draws: a chain must never change it on resume.
+        "thin": cfg.output.thin,
+    }
+
+
+def _digest(payload: dict[str, Any], fingerprints: Mapping[str, str]) -> str:
+    text = json.dumps(
+        {"payload": payload, "fingerprints": dict(sorted(fingerprints.items()))},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def model_hash(cfg: RunConfig, fingerprints: Mapping[str, str]) -> str:
+    """sha256 hex digest of model_payload(cfg) and the caller's content fingerprints."""
+    return _digest(model_payload(cfg), fingerprints)
+
+
+def run_hash(cfg: RunConfig, fingerprints: Mapping[str, str]) -> str:
+    """sha256 hex digest of run_payload(cfg) and the caller's content fingerprints."""
+    return _digest(run_payload(cfg), fingerprints)
+
+
+def file_sha256(path: str) -> str:
+    """sha256 hex digest of the content of the file at `path`."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(_HASH_CHUNK_BYTES):
+            h.update(chunk)
+    return h.hexdigest()

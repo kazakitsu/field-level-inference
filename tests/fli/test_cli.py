@@ -1,6 +1,6 @@
 """Specification of the command line (`python -m fli ...`; design 6.6, 6.8) on the tiny K-lin
-problem of fli_testing_runner, written as legacy params files under tmp_path, with data made by
-`fli mock`.  Most tests call `fli.cli.main` in-process (compiled loops are shared through the
+problem of fli_testing_runner, written as TOML configuration files under tmp_path, with data made
+by `fli mock`.  Most tests call `fli.cli.main` in-process (compiled loops are shared through the
 context cache of fli.cli); the two `slow` tests run real subprocesses."""
 
 import fli  # noqa: F401, I001  (first: enables x64 before anything else)
@@ -19,7 +19,22 @@ import pytest
 
 from fli import io
 from fli.cli import EXIT_BUSY, EXIT_CONFIG, main, parse_chains, parse_time_limit
-from fli.config import ConfigError, load
+from fli.config import (
+    ConfigError,
+    DataConfig,
+    GridConfig,
+    InitConfig,
+    LikelihoodConfig,
+    ModelConfig,
+    Normal,
+    OutputConfig,
+    ParamConfig,
+    RunConfig,
+    SamplerConfig,
+    Uniform,
+    load,
+)
+from fli.config_toml import to_toml
 from fli.posterior import log_density_parts, logp_canonical
 from fli.runner import budget as budget_mod
 from fli.runner.context import build_context
@@ -28,40 +43,44 @@ from fli_testing_runner import TINY_SEED
 
 REPO = Path(__file__).resolve().parents[2]
 PT_FIELD = "/home/akitsukz/PT-field-modeling"
-TRUTH_LINES = {
-    "A": "0.5 1.5 1.0",
-    "growth_f": "0.0 2.0 0.7175181128407132",
-    "Ab1": "0.0 4.0 1.0",
-    "c0": "0.0 20.0 0.0",
-    "log_Perr": "8.0 1.0 8.0",
+# name -> (prior, initial value or None), in the order of the configuration.
+TRUTH_PARAMS = {
+    "A": (Uniform(0.5, 1.5), 1.0),
+    "growth_f": (Uniform(0.0, 2.0), 0.7175181128407132),
+    "Ab1": (Uniform(0.0, 4.0), 1.0),
+    "c0": (Normal(0.0, 20.0), 0.0),
+    "log_Perr": (Normal(8.0, 1.0), 8.0),
 }
 
 
-def write_params(path: Path, save: Path, data: Path, extra=(), params=None) -> str:
-    """The tiny K-lin problem as a legacy params file (pk from the emulator, static cosmology;
-    warmup 30, max_doublings 4, one-draw batches, follower warmup 1)."""
-    lines = {
-        "data_path": str(data),
-        "save_path": str(save),
-        "boxsize": "1000.0",
-        "redshift": "0.5",
-        "which_pk": "cosmo",
-        "which_ics": "varied_ics",
-        "ng": "6",
-        "ng_L": "6",
-        "ng_E": "6",
-        "model_name": "1lpt_matter_rsd_lin_c0",
-        "kmax": "0.03",
-        "n_warmup": "30",
-        "n_samples": "12",
-        "mcmc_seed": str(TINY_SEED),
-        "max_doublings": "4",
-        "batch_seconds": "1e-9",
-        "follower_warmup": "1",
-        **(TRUTH_LINES if params is None else params),
-    }
-    text = "\n".join(f"{k} {v}" for k, v in lines.items()) + "\n" + "\n".join(extra) + "\n"
-    path.write_text(text)
+def write_config(path: Path, run_dir: Path, data: Path, params=None) -> str:
+    """The tiny K-lin problem as a TOML configuration file (pk from the emulator, static
+    cosmology; warmup 30, max_doublings 4, one-draw batches, follower warmup 1).
+    params: {name: (prior, initial value or None)}, default TRUTH_PARAMS."""
+    params = TRUTH_PARAMS if params is None else params
+    cfg = RunConfig(
+        data=DataConfig(file=str(data), box=1000.0, redshift=0.5),
+        grid=GridConfig(ng=6, ng_L=6, ng_E=6),
+        model=ModelConfig(
+            pk="cosmo",
+            forward="lpt",
+            lpt_order=1,
+            matter=True,
+            rsd=True,
+            bias_order=1,
+            name="1lpt_matter_rsd_lin_c0",
+        ),
+        likelihood=LikelihoodConfig("gaussian_k", kmax=0.03),
+        params=tuple(ParamConfig(name, prior=prior) for name, (prior, _) in params.items()),
+        init=InitConfig(
+            values=tuple((name, v) for name, (_, v) in params.items() if v is not None)
+        ),
+        sampler=SamplerConfig(
+            warmup=30, draws=12, seed=TINY_SEED, max_doublings=4, follower_warmup=1
+        ),
+        output=OutputConfig(run_dir=str(run_dir), ic_snapshots=True, batch_seconds=1e-9),
+    )
+    path.write_text(to_toml(cfg))
     return str(path)
 
 
@@ -74,11 +93,11 @@ def base(tmp_path_factory):
     """{"dir", "data", "params"(name) -> path}: mock data written by `fli mock`."""
     root = tmp_path_factory.mktemp("cli")
     data = root / "mock_data.npy"
-    mock_params = write_params(root / "mock.dat", root / "unused", data)
+    mock_params = write_config(root / "mock.toml", root / "unused_run", data)
     assert main(["mock", mock_params, "--out", str(root / "mock"), "--seed-ic", "11"]) == 0
 
     def params(name: str, **kwargs) -> str:
-        return write_params(root / f"{name}.dat", root / name, data, **kwargs)
+        return write_config(root / f"{name}.toml", root / f"{name}_run", data, **kwargs)
 
     return {"dir": root, "data": data, "params": params}
 
@@ -89,7 +108,7 @@ def chains_status(run_dir: Path) -> dict:
 
 
 def subprocess_free_status(run_dir: Path) -> dict:
-    from fli.runner.status import run_status
+    from fli.runner.commands import run_status
 
     return run_status(run_dir)
 
@@ -148,8 +167,8 @@ def test_mock_writes_data_that_the_same_config_can_read(base, capsys):
     d_obs = float(ctx.data.like.d_obs)
     assert abs(float(parts["chi2"]) / d_obs - 1.0) < 5.0 * np.sqrt(2.0 / d_obs)
     # A truth value that is missing is an error naming it (exit code 2, no traceback).
-    no_c0 = dict(TRUTH_LINES, c0="0.0 20.0")
-    missing = write_params(root / "missing.dat", root / "x", root / "x.npy", params=no_c0)
+    no_c0 = dict(TRUTH_PARAMS, c0=(Normal(0.0, 20.0), None))
+    missing = write_config(root / "missing.toml", root / "x_run", root / "x.npy", params=no_c0)
     capsys.readouterr()
     assert main(["mock", missing, "--out", str(root / "x")]) == EXIT_CONFIG
     err = capsys.readouterr().err
@@ -163,11 +182,11 @@ def test_init_is_idempotent_and_refuses_another_posterior(base, capsys):
     assert "created" in capsys.readouterr().out
     assert main(["init", params]) == 0
     assert "unchanged" in capsys.readouterr().out
-    other = write_params(
-        base["dir"] / "init_other.dat",
-        base["dir"] / "init",
+    other = write_config(
+        base["dir"] / "init_other.toml",
+        base["dir"] / "init_run",
         base["data"],
-        params=dict(TRUTH_LINES, log_Perr="8.0 2.0 8.0"),
+        params=dict(TRUTH_PARAMS, log_Perr=(Normal(8.0, 2.0), 8.0)),
     )
     assert main(["init", other]) == EXIT_CONFIG
     err = capsys.readouterr().err
@@ -312,11 +331,11 @@ def test_tuning_from_another_run(base, features, capsys):
     for key in theirs:
         if key.startswith("transform."):
             assert np.array_equal(mine[key], theirs[key]), key
-    other = write_params(
-        base["dir"] / "follower_other.dat",
-        base["dir"] / "follower_other",
+    other = write_config(
+        base["dir"] / "follower_other.toml",
+        base["dir"] / "follower_other_run",
         base["data"],
-        params=dict(TRUTH_LINES, log_Perr="8.0 2.0 8.0"),
+        params=dict(TRUTH_PARAMS, log_Perr=(Normal(8.0, 2.0), 8.0)),
     )
     capsys.readouterr()
     assert main(["warmup", other, "--tuning-from", str(run_dir_of(a))]) == EXIT_CONFIG
@@ -324,7 +343,7 @@ def test_tuning_from_another_run(base, features, capsys):
 
 
 def test_bench_reports_timings_memory_and_the_problem(base, capsys):
-    from fli.runner.bench import flatten
+    from fli.runner.commands import flatten
 
     params = base["params"]("bench")
     capsys.readouterr()

@@ -20,7 +20,7 @@ from fli.runner import batches
 from fli.runner import chain_state
 from fli.runner import chain as chain_mod
 from fli.runner.chain import advance
-from fli.config_hash import model_hash, run_payload
+from fli.config import model_hash, run_payload
 from fli.config_toml import to_toml
 from fli.cosmology import growth_f_fitting
 from fli.ic import legacy_ic_to_w
@@ -39,7 +39,7 @@ from fli.runner.datafiles import environment_record, fingerprints, load_initial_
 from fli.runner.init import initial_canonical
 from fli.runner.tuning import read_tuning, tuning_path, write_tuning
 from fli.runner.target import draw_outputs
-from fli.runner.warmup_phase import piece_cap
+from fli.runner.chain import piece_cap
 from fli_testing import REDSHIFT, TRUTH, small_config
 from fli_testing_runner import CountingBudget, relocate, tiny_config, with_settings, write_mock
 
@@ -554,7 +554,7 @@ def _outputs_at(cfg, values):
 
 
 def test_cosmology_outputs_sigma8_om_and_h0(tmp_path):
-    from field_level.cosmo_util import Pk_Provider
+    from fli.cosmology import Pk_Provider
 
     cfg = small_config(pk="cosmo", output={"run_dir": str(tmp_path / "run")})
     ctx, _, out = _outputs_at(cfg, {**TRUTH, "A": 1.1, "oc": 0.125, "hubble": 0.7})
@@ -633,7 +633,7 @@ def test_every_commit_refreshes_the_lock(tiny):
 
 
 def test_a_chain_starts_from_the_white_noise_written_by_fli_mock(tiny, tmp_path):
-    from fli.runner.mock import write_mock as write_fli_mock
+    from fli.runner.commands import write_mock as write_fli_mock
 
     truth = {name: TRUTH[name] for name in ("A", "growth_f", "Ab1", "c0", "log_Perr")}
     cfg0 = tiny_config(tmp_path / "run", tmp_path / "unused.npy")

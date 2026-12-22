@@ -13,6 +13,8 @@ from fli.errors import ConfigError
 from fli.ic import count_real_dof, mode_table
 from fli.transforms import (
     CORE_KINDS,
+    FourierDiag,
+    GlobalAffine,
     from_arrays,
     make_aux,
     make_transform,
@@ -20,8 +22,6 @@ from fli.transforms import (
     symmetrize_scale,
     to_arrays,
 )
-from fli.transforms.fourier_diag import FourierDiag
-from fli.transforms.global_affine import GlobalAffine
 
 N_THETA = 5
 NG = 8

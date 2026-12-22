@@ -2,12 +2,7 @@
 
 import fli  # noqa: F401, I001  (first: enables x64 before anything else)
 
-import collections
-import contextlib
-import functools
 import math
-import warnings
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -31,7 +26,6 @@ from fli.config import (
     Uniform,
     UnsupportedError,
 )
-from fli.config_legacy import load_legacy
 from fli.params import (
     BIAS_PAIRS,
     COSMO_DEFAULTS,
@@ -41,15 +35,6 @@ from fli.params import (
     constrain,
     resolve,
     unconstrain,
-)
-
-REPO = Path(__file__).resolve().parents[2]
-CORPUS_DIR = REPO / "scripts" / "slurm"
-KLIN_FILE = (
-    CORPUS_DIR
-    / "gaussian_mocks"
-    / "params_1lpt_matter_rsd_lin_d512_s1995_ng128_k0.1_k_space_b1_0_0_logPerr_free_"
-    "chain0_restart0.dat"
 )
 
 U = Uniform
@@ -120,87 +105,26 @@ QUAD_PLAIN = {
 }
 
 
-@functools.lru_cache(maxsize=1)
-def corpus_configs():
-    configs = {}
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # most files have a non-zero i_contd
-        for path in sorted(CORPUS_DIR.glob("**/params_*.dat")):
-            # Load failures are reported by test_config.test_every_corpus_file_loads.
-            with contextlib.suppress(ConfigError):
-                configs[str(path)] = load_legacy(str(path))
-    return configs
-
-
 # ---------------------------------------------------------------------------------------------
-# Corpus and production file
+# Production K-lin parameters and rules on given parameters
 # ---------------------------------------------------------------------------------------------
 
-
-def uncommented_tokens(path):
-    """Token lists of the lines of a params file with '#' comments removed (plain text scan)."""
-    lines = Path(path).read_text().splitlines()
-    return [line.split("#", 1)[0].split() for line in lines if line.split("#", 1)[0].strip()]
-
-
-def corpus_defects(path):
-    """(a) bias order 1 with A2b2 / A2bG2 lines, (b) growth_f without RSD (legacy substrings)."""
-    toks = uncommented_tokens(path)
-    keys = {t[0] for t in toks}
-    model = " ".join(t[1] for t in toks if t[0] == "model_name" and len(t) > 1).lower()
-    lin_only = "lin" in model and "quad" not in model and "cubic" not in model
-    a = lin_only and bool(keys & {"A2b2", "A2bG2"})
-    b = "rsd" not in model and "growth_f" in keys
-    return a, b
-
-
-# Counts of the known corpus defects (a change of the corpus must be noticed).
-N_DEFECT_A_ONLY = 8
-N_DEFECT_B = 2
-
-
-def test_every_corpus_file_builds_a_param_set():
-    if not CORPUS_DIR.is_dir():
-        pytest.skip("scripts/slurm is absent")
-    configs = corpus_configs()
-    assert configs
-    n_a_only = n_b = unsampled = 0
-    names = collections.Counter()
-    for path, cfg in configs.items():
-        a, b = corpus_defects(path)
-        n_a_only += a and not b
-        n_b += b
-        if a or b:
-            with pytest.raises(ConfigError) as info:
-                build_param_set(cfg)
-            msg = str(info.value)
-            if b:
-                assert "growth_f" in msg and "RSD" in msg, (path, msg)
-            else:
-                assert "no effect" in msg, (path, msg)
-            continue
-        pset = build_param_set(cfg)
-        names[pset.names] += 1
-        members = set(pset.names) | {m for p in pset.pairs for m in (p.scaled, p.plain)}
-        known = members | {name for name, _ in pset.fixed}
-        block = cfg.sampler.dense_block or ()
-        assert set(block) <= known, (path, set(block) - known)
-        partners = {m for p in pset.pairs if p.status == "sampled" for m in (p.scaled, p.plain)}
-        unsampled += bool(set(block) - set(pset.names) - partners)
-    assert (n_a_only, n_b) == (N_DEFECT_A_ONLY, N_DEFECT_B)
-    summary = "\n".join(f"{n:5d} x {t}" for t, n in names.most_common())
-    print(
-        f"\n{sum(names.values())}/{len(configs)} build a ParamSet; dense_mass lists a "
-        f"non-sampled name in {unsampled} files; sampled-name tuples:\n{summary}"
-    )
+# Priors of the production K-lin run (1lpt_matter_rsd_lin_c0_c2_c4, emulator P(k)), in its order.
+KLIN_PRODUCTION = {
+    "A": U(0.5, 1.5),
+    "oc": U(0.05, 0.255),
+    "hubble": U(0.64, 0.82),
+    "growth_f": U(0.0, 2.0),
+    "Ab1": U(0.0, 4.0),
+    "c0": N(0.0, 20.0),
+    "c2": N(0.0, 20.0),
+    "c4": N(0.0, 20.0),
+    "log_Perr": N(8.0, 1.0),
+}
 
 
 def test_kl_production_parameters():
-    if not KLIN_FILE.is_file():
-        pytest.skip("production K-lin params file is absent")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        pset = build_param_set(load_legacy(str(KLIN_FILE)))
+    pset = build_param_set(make_cfg(KLIN_PRODUCTION, dense=tuple(KLIN_PRODUCTION)))
     assert pset.names == ("A", "oc", "hubble", "growth_f", "Ab1", "c0", "c2", "c4", "log_Perr")
     priors = {s.name: s.prior for s in pset.sampled}
     assert priors == {
@@ -225,6 +149,19 @@ def test_kl_production_parameters():
         (),
     )
     assert amplitude_is_primary(pset)
+
+
+@pytest.mark.parametrize("name", ["A2b2", "A2bG2"])
+def test_second_order_bias_has_no_effect_at_bias_order_one(name):
+    with pytest.raises(ConfigError, match=f"params.{name} = .*has no effect at bias_order 1"):
+        build_param_set(make_cfg({name: N(0.0, 1.0), "log_Perr": N(8.0, 1.0)}, bias_order=1))
+    pset = build_param_set(make_cfg({name: N(0.0, 1.0), "log_Perr": N(8.0, 1.0)}, bias_order=2))
+    assert name in pset.names
+
+
+def test_growth_f_without_rsd_is_rejected():
+    with pytest.raises(ConfigError, match="params.growth_f = .*no RSD"):
+        build_param_set(make_cfg({"growth_f": U(0.0, 2.0), "log_Perr": N(8.0, 1.0)}, rsd=False))
 
 
 def test_plain_bias_names_match_bias_pairs():

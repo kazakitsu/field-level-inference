@@ -339,6 +339,13 @@ def test_unsupported_models_raise(block, fields, key):
         forward.build_forward(cfg)
 
 
+@pytest.mark.parametrize("bias_order", [0, 3])
+def test_operator_coefficients_reject_an_unsupported_bias_order(bias_order):
+    model = forward.build_forward(small_config())
+    with pytest.raises(UnsupportedError, match="model.bias_order"):
+        forward.operator_coefficients(model.setup.grid_out, VALUES, bias_order)
+
+
 # ---------------------------------------------------------------------------------------------
 # Second-order bias (K-quad)
 # ---------------------------------------------------------------------------------------------

@@ -1,13 +1,15 @@
 """Command line of fli: `python -m fli <command> ...` (design 6.6, 6.8).
 
-    fli init    PARAMS
-    fli warmup  PARAMS [--chains SPEC] [--time-limit T] [--margin S] [--tuning-from PATH]
+    fli init    CONFIG
+    fli warmup  CONFIG [--chains SPEC] [--time-limit T] [--margin S] [--tuning-from PATH]
                        [--hard-exit | --no-hard-exit]
-    fli sample  PARAMS [--chains SPEC] [--n-draws N] [... as warmup]
+    fli sample  CONFIG [--chains SPEC] [--n-draws N] [... as warmup]
     fli status  RUN_DIR [--json]
     fli export-state RUN_DIR --chain C --out FILE.npz
-    fli mock    PARAMS --out PREFIX [--seed-ic S] [--seed-noise S] [--set NAME=VALUE ...]
-    fli bench   PARAMS [--repeat N] [--mock] [--json]
+    fli mock    CONFIG --out PREFIX [--seed-ic S] [--seed-noise S] [--set NAME=VALUE ...]
+    fli bench   CONFIG [--repeat N] [--mock] [--json]
+
+CONFIG is a TOML configuration file (fli.config_toml).
 
 Every command prints one line per chain on stdout and details on stderr.  Exit codes: 0 when
 the work is complete and also when a chain paused (time limit or signal: run the same command
@@ -27,17 +29,14 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from fli.config import ConfigError, RunConfig, load
-from fli.config_hash import run_hash
+from fli.config import ConfigError, RunConfig, load, run_hash
 from fli.io import ChainBusyError, write_env
-from fli.runner import bench as bench_mod
 from fli.runner import budget as budget_mod
+from fli.runner import commands as bench_mod
 from fli.runner.chain import advance
+from fli.runner.commands import export_state, format_status, run_status, write_mock
 from fli.runner.context import RunContext, build_context, init_run_dir
 from fli.runner.datafiles import environment_record, fingerprints
-from fli.runner.export import export_state
-from fli.runner.mock import write_mock
-from fli.runner.status import format_status, run_status
 from fli.runner.tuning import tuning_path
 
 __all__ = ["EXIT_OK", "EXIT_CONFIG", "EXIT_BUSY", "parse_chains", "parse_time_limit", "main"]
@@ -45,6 +44,8 @@ __all__ = ["EXIT_OK", "EXIT_CONFIG", "EXIT_BUSY", "parse_chains", "parse_time_li
 EXIT_OK, EXIT_CONFIG, EXIT_BUSY = 0, 2, 3
 # Default --margin (design 6.6: 10 minutes).
 DEFAULT_MARGIN = budget_mod.DEFAULT_MARGIN_SECONDS
+# Metavar and help of the positional configuration argument.
+CONFIG_METAVAR, CONFIG_HELP = "CONFIG", "TOML configuration file"
 # Default seeds of `fli mock`.
 DEFAULT_SEED_IC, DEFAULT_SEED_NOISE = 1, 2
 _HMS = re.compile(r"^(\d+):([0-5]?\d):([0-5]?\d(?:\.\d*)?)$")
@@ -198,7 +199,7 @@ def _cmd_bench(args) -> int:
 
 
 def _add_run_options(p: argparse.ArgumentParser, *, draws: bool) -> None:
-    p.add_argument("params", help="legacy params file or TOML file")
+    p.add_argument("params", metavar=CONFIG_METAVAR, help=CONFIG_HELP)
     p.add_argument("--chains", help="chains to advance: 0-3, 0,2,5 or 4 (default sampler.chain)")
     if draws:
         p.add_argument("--n-draws", type=int, help="total draws per chain (default sampler.draws)")
@@ -218,7 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fli", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="resolve the config and create the run directory").add_argument(
-        "params"
+        "params", metavar=CONFIG_METAVAR, help=CONFIG_HELP
     )
     _add_run_options(sub.add_parser("warmup", help="run the warmup of chains"), draws=False)
     _add_run_options(sub.add_parser("sample", help="advance chains to their draws"), draws=True)
@@ -230,13 +231,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chain", type=int, required=True)
     p.add_argument("--out", required=True)
     p = sub.add_parser("mock", help="mock data of the configured model")
-    p.add_argument("params")
+    p.add_argument("params", metavar=CONFIG_METAVAR, help=CONFIG_HELP)
     p.add_argument("--out", required=True, help="prefix of the written files")
     p.add_argument("--seed-ic", type=int, default=DEFAULT_SEED_IC)
     p.add_argument("--seed-noise", type=int, default=DEFAULT_SEED_NOISE)
     p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     p = sub.add_parser("bench", help="time and memory of one gradient of a configuration")
-    p.add_argument("params")
+    p.add_argument("params", metavar=CONFIG_METAVAR, help=CONFIG_HELP)
     p.add_argument("--repeat", type=int, default=bench_mod.DEFAULT_REPEAT)
     p.add_argument("--mock", action="store_true", help="replace the data by a mock at the truth")
     p.add_argument("--json", action="store_true")

@@ -1,4 +1,9 @@
-"""Coordinate maps T: q -> x of the sampler, built as a chain of components (design 5.1).
+"""Coordinate transforms of the sampler (design 5.1): the component protocol, composition, the
+npz spec, and the Core components ``global_affine`` and ``fourier_diag``.
+
+Importing this module registers the Core component kinds.
+
+Coordinate maps T: q -> x of the sampler, built as a chain of components (design 5.1).
 
 Canonical coordinates x = (theta_u, w): ``theta_u`` (n_theta,) real, the unconstrained global
 parameters; ``w`` (ng, ng, ng) real, unit white noise (``fli.ic`` convention 7).  Sampler
@@ -16,20 +21,66 @@ every map is jit / grad / vmap compatible.
 The npz spec of a transform (:func:`to_arrays`, :func:`from_arrays`) stores ``"kinds"`` (1-d
 unicode array, the component kinds in chain order) and ``"c<i>.<name>"`` for every array
 ``name`` of component i.
+
+Component ``global_affine``: theta' = m + L @ theta, z' = z (design 5.1, ``GlobalAffine``).
+
+``p = {"m": (n_theta,) float64, "L": (n_theta, n_theta) float64}`` with L lower triangular and a
+positive diagonal; log|det| = sum(log(diag L)), a constant.  Sampling the unit-metric target in
+theta is equivalent to HMC in theta' with the dense mass matrix M of inverse M^-1 = L L^T.
+
+Component ``fourier_diag``: a diagonal Fourier-space scaling of the IC (design 5.1,
+``FourierDiag``), theta' = theta.
+
+With F the orthonormal real FFT (``jnp.fft.rfftn(z, norm="ortho")``), B = ``aux["band"]``,
+S = ``p["S"]`` (ng, ng, ng // 2 + 1) real:
+
+    forward:  w = z + F^-1[ where(B, (S - 1) F z, 0) ]
+    inverse:  z = w + F^-1[ where(B, (1 / S - 1) F w, 0) ]
+    logdet  = sum over B of mult * log(S)
+
+The map is written as the identity plus a correction on the band, not as ``F^-1[S F z]``: the
+modes outside the band (the Nyquist planes and the DC mode) pass through unchanged, bit for bit
+when S = 1, so the map stays an exact bijection even with an FFT that cannot represent the Nyquist
+planes (the slab FFT of lss_utils drops them; design 5.1, 7.3).
+
+S must be positive and even under k -> -k on the m_z = 0 plane within the band.  Then the
+correction is the inverse transform of a Hermitian spectrum, w is real, F w = S F z on the band,
+and every real degree of freedom of a band mode is scaled by S: hence the multiplicity of
+``fli.ic`` convention 6 in the log-determinant.  The band holds no self-conjugate mode
+(``make_aux``).  Values of S outside the band are ignored.  Equivalent to HMC with a diagonal
+mass matrix of the IC in Fourier space, inverse mass S^2 per mode.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.scipy.linalg import solve_triangular
 
 from fli.errors import ConfigError
-from fli.ic import MIN_GRID_SIZE, ModeTable
+from fli.ic import MIN_GRID_SIZE, ModeTable, kz0_mirror
+
+__all__ = [
+    "CORE_KINDS",
+    "Component",
+    "FourierDiag",
+    "GlobalAffine",
+    "Position",
+    "Transform",
+    "from_arrays",
+    "make_aux",
+    "make_transform",
+    "register",
+    "registered_kinds",
+    "symmetrize_scale",
+    "to_arrays",
+]
+
 
 Array = jax.Array
 Position = dict  # {"theta": Array (n_theta,), "z": Array (ng, ng, ng)}
@@ -43,6 +94,15 @@ KEY_SEPARATOR = "."
 # Sizes used to ask a component for the names of its arrays (any valid sizes give the same names).
 _PROBE_N_THETA = 1
 _PROBE_NG = MIN_GRID_SIZE
+
+# The components of the Core sampler (dense global block + diagonal Fourier IC metric).
+CORE_KINDS = ("global_affine", "fourier_diag")
+
+# The three grid axes of z (also with a leading batch axis under vmap they are the last three).
+_FIELD_AXES = (-3, -2, -1)
+
+
+# --- Component protocol, composition and npz spec ---
 
 
 class Component(Protocol):
@@ -238,3 +298,140 @@ def from_arrays(arrays: Mapping[str, np.ndarray]) -> tuple[Transform, tuple[dict
                 f"expected {sorted(expected)}"
             )
     return transform, tuple(params)
+
+
+# --- Component global_affine ---
+
+
+def _host(p: dict, name: str) -> np.ndarray:
+    if name not in p:
+        raise ConfigError(f"global_affine params have no {name!r} array; give 'm' and 'L'")
+    return np.asarray(p[name], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class GlobalAffine:
+    """theta' = m + L @ theta (L lower triangular, diag L > 0), z' = z."""
+
+    kind: ClassVar[str] = "global_affine"
+
+    def forward(self, p: dict, theta: Array, z: Array, aux: dict) -> tuple[Array, Array, Array]:
+        """theta (n_theta,) real -> m + L @ theta; z (ng, ng, ng) unchanged;
+        logdet = sum(log(diag L))."""
+        L = p["L"]
+        theta_new = p["m"] + L @ theta
+        logdet = jnp.sum(jnp.log(jnp.diagonal(L)))
+        return theta_new, z, logdet
+
+    def inverse(self, p: dict, theta: Array, z: Array, aux: dict) -> tuple[Array, Array]:
+        """theta' -> L^-1 (theta' - m) by a lower-triangular solve; z unchanged."""
+        return solve_triangular(p["L"], theta - p["m"], lower=True), z
+
+    def validate(self, p: dict, aux: dict) -> None:
+        """ConfigError unless m is (n,) and finite, and L is (n, n), finite, with a strictly
+        upper part exactly zero and a positive diagonal."""
+        m, L = _host(p, "m"), _host(p, "L")
+        if m.ndim != 1 or L.shape != (m.size, m.size):
+            raise ConfigError(
+                f"global_affine m has shape {m.shape} and L {L.shape}; they must be (n,) and "
+                f"(n, n) with n = n_theta"
+            )
+        if not np.all(np.isfinite(m)) or not np.all(np.isfinite(L)):
+            raise ConfigError("global_affine m or L has non-finite entries; give finite arrays")
+        if np.any(np.triu(L, k=1) != 0.0):
+            raise ConfigError(
+                "global_affine L has a non-zero strictly upper triangle; L must be lower "
+                "triangular (e.g. a Cholesky factor of the inverse mass matrix)"
+            )
+        diag = np.diagonal(L)
+        if not np.all(diag > 0.0):
+            raise ConfigError(
+                f"global_affine L has diagonal {diag.tolist()}; every diagonal entry must be > 0"
+            )
+
+    def identity(self, n_theta: int, ng: int) -> dict:
+        """m = 0, L = I (float64)."""
+        return {
+            "m": jnp.zeros((n_theta,), dtype=jnp.float64),
+            "L": jnp.eye(n_theta, dtype=jnp.float64),
+        }
+
+
+# --- Component fourier_diag ---
+
+
+def _band_correction(x: Array, factor: Array, band: Array) -> Array:
+    """F^-1[ where(band, factor * F x, 0) ] for x (ng, ng, ng) real; factor real on the layout."""
+    xk = jnp.fft.rfftn(x, axes=_FIELD_AXES, norm="ortho")
+    ck = jnp.where(band, factor * xk, 0.0)
+    return jnp.fft.irfftn(ck, s=x.shape[-3:], axes=_FIELD_AXES, norm="ortho")
+
+
+def _band_scale(p: dict, aux: dict) -> Array:
+    # S on the band and 1 elsewhere: out-of-band values never reach the value or the gradient.
+    return jnp.where(aux["band"], p["S"], 1.0)
+
+
+def symmetrize_scale(S: np.ndarray) -> np.ndarray:
+    """Host side.  A float64 copy of S, (n, n, n // 2 + 1) real, whose m_z = 0 plane is exactly
+    even: the average of S(k) and S(-k) there.  Other planes are copied unchanged."""
+    out = np.array(S, dtype=np.float64, copy=True)
+    # a + b == b + a exactly in floating point, so the result is exactly even.
+    out[..., 0] = 0.5 * (out[..., 0] + kz0_mirror(out))
+    return out
+
+
+@dataclass(frozen=True)
+class FourierDiag:
+    """w = z + F^-1[where(B, (S - 1) F z, 0)], theta' = theta."""
+
+    kind: ClassVar[str] = "fourier_diag"
+
+    def forward(self, p: dict, theta: Array, z: Array, aux: dict) -> tuple[Array, Array, Array]:
+        """z (ng, ng, ng) real -> w (ng, ng, ng) real; theta unchanged;
+        logdet = sum over the band of mult * log(S)."""
+        S = _band_scale(p, aux)
+        w = z + _band_correction(z, S - 1.0, aux["band"])
+        logdet = jnp.sum(jnp.where(aux["band"], aux["mult"] * jnp.log(S), 0.0))
+        return theta, w, logdet
+
+    def inverse(self, p: dict, theta: Array, z: Array, aux: dict) -> tuple[Array, Array]:
+        """w (ng, ng, ng) real -> z = w + F^-1[where(B, (1 / S - 1) F w, 0)]; theta unchanged."""
+        S = _band_scale(p, aux)
+        return theta, z + _band_correction(z, 1.0 / S - 1.0, aux["band"])
+
+    def validate(self, p: dict, aux: dict) -> None:
+        """ConfigError unless S has the shape of aux["band"], is finite and > 0 everywhere, and
+        is exactly even under k -> -k on the m_z = 0 plane within the band."""
+        if "S" not in p:
+            raise ConfigError("fourier_diag params have no 'S' array; give 'S'")
+        S = np.asarray(p["S"], dtype=np.float64)
+        band = np.asarray(aux["band"], dtype=bool)
+        if S.shape != band.shape:
+            raise ConfigError(
+                f"fourier_diag S has shape {S.shape}; it must have the rfftn layout {band.shape}"
+            )
+        if not np.all(np.isfinite(S)):
+            raise ConfigError("fourier_diag S has non-finite entries; give a finite scale")
+        if not np.all(S > 0.0):
+            raise ConfigError(
+                f"fourier_diag S has min {S.min()!r}; every entry must be > 0 (use 1 outside "
+                f"the band)"
+            )
+        band0 = band[..., 0]
+        odd = band0 & (S[..., 0] != kz0_mirror(S))
+        if np.any(odd):
+            raise ConfigError(
+                f"fourier_diag S is not even under k -> -k on the m_z = 0 plane at "
+                f"{int(odd.sum())} band modes; apply fli.transforms.symmetrize_scale"
+            )
+
+    def identity(self, n_theta: int, ng: int) -> dict:
+        """S = 1 on the rfftn layout (ng, ng, ng // 2 + 1) (float64)."""
+        return {"S": jnp.ones((ng, ng, ng // 2 + 1), dtype=jnp.float64)}
+
+
+# --- Registration of the Core components ---
+
+register(GlobalAffine.kind, GlobalAffine)
+register(FourierDiag.kind, FourierDiag)

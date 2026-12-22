@@ -14,8 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from fli import io
-from fli.config import RunConfig
-from fli.config_hash import model_hash, run_hash, run_payload
+from fli.config import RunConfig, model_hash, run_hash, run_payload
 from fli.ic import mode_table
 from fli.kernels import Kernel, make_kernel
 from fli.posterior import Posterior, PosteriorData, build_posterior, prepare_data
@@ -76,7 +75,7 @@ def build_context(cfg: RunConfig, *, observed: np.ndarray | None = None) -> RunC
 
 def run_record(ctx: RunContext) -> dict:
     """The run-level facts recorded in run.json, identical for every chain and job of a run:
-    model_hash, run_hash, fingerprints, payload (`config_hash.run_payload`), n_theta, names (the
+    model_hash, run_hash, fingerprints, payload (`config.run_payload`), n_theta, names (the
     sampled variables in theta_u order), ng, dim (n_theta + ng^3) and d_obs (observed real
     degrees of freedom of the likelihood).  The per-job configuration goes to env/<job>.json
     (`datafiles.environment_record`)."""
