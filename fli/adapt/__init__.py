@@ -1,0 +1,71 @@
+"""Warmup building blocks (design 5.3): the segment schedule, the estimators that turn the draws of
+a window into transform arrays, and the step-size adaptation.  The loop that uses them is the
+runner's."""
+
+from fli.adapt.estimators import (
+    MIN_VARIANCE,
+    SHRINK_COUNT,
+    SHRINK_FLOOR,
+    AdaptError,
+    condition_number,
+    fourier_scale,
+    global_block,
+)
+from fli.adapt.schedule import (
+    BASE_WINDOW,
+    INIT_BUFFER,
+    SHORT_INIT_FRACTION,
+    SHORT_TERM_FRACTION,
+    SHORT_WARMUP,
+    TERM_BUFFER,
+    Segment,
+    locate,
+    piece_length,
+    step_only_schedule,
+    warmup_schedule,
+)
+from fli.adapt.step_size import (
+    DA_FIELDS,
+    DA_GAMMA,
+    DA_KAPPA,
+    DA_T0,
+    da_current,
+    da_final,
+    da_from_arrays,
+    da_init,
+    da_to_arrays,
+    da_update,
+    find_initial_step_size,
+)
+
+__all__ = [
+    "BASE_WINDOW",
+    "DA_FIELDS",
+    "DA_GAMMA",
+    "DA_KAPPA",
+    "DA_T0",
+    "INIT_BUFFER",
+    "MIN_VARIANCE",
+    "SHORT_INIT_FRACTION",
+    "SHORT_TERM_FRACTION",
+    "SHORT_WARMUP",
+    "SHRINK_COUNT",
+    "SHRINK_FLOOR",
+    "TERM_BUFFER",
+    "AdaptError",
+    "Segment",
+    "condition_number",
+    "da_current",
+    "da_final",
+    "da_from_arrays",
+    "da_init",
+    "da_to_arrays",
+    "da_update",
+    "find_initial_step_size",
+    "fourier_scale",
+    "global_block",
+    "locate",
+    "piece_length",
+    "step_only_schedule",
+    "warmup_schedule",
+]

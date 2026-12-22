@@ -3,7 +3,6 @@ from functools import partial
 from jax import jit
 import jax.numpy as jnp
 import jax.scipy as jsp
-from cosmopower_jax.cosmopower_jax import CosmoPowerJAX as CPJ
 
 @jit
 def growth_f_fitting(z, OM0):
@@ -16,6 +15,8 @@ def growth_f_fitting(z, OM0):
 class Pk_Provider:
     """Small helper to supply [k, P(k)] in physical h/Mpc units for Base_Forward.linear_modes."""
     def __init__(self):
+        from cosmopower_jax.cosmopower_jax import CosmoPowerJAX as CPJ
+
         self.cp = CPJ(probe='mpk_lin')
 
     @partial(jit, static_argnames=('self',))
